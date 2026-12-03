@@ -32,12 +32,11 @@ async fn main() -> anyhow::Result<()> {
         config.scanner.verify_tls_certificates = false;
     }
 
-    apply_profile(&mut config, &args);
+    apply_profile(&mut config, &args)?;
 
     if args.safe_mode {
-        info!("safe mode enabled: disabling portscan and secrets modules");
-        config.modules.portscan.enabled = false;
-        config.modules.secrets.enabled = false;
+        info!("safe mode enabled: disabling port scanning, path probing and intrusive tools");
+        apply_safe_mode(&mut config);
     }
 
     let target = Target::parse(&args.target)?;
@@ -57,15 +56,35 @@ async fn main() -> anyhow::Result<()> {
 /// Apply the user's chosen module profile (--full, --quick, --modules) on top
 /// of the loaded configuration. When none of these flags are supplied the
 /// embedded config defaults are used unchanged.
-fn apply_profile(config: &mut Config, args: &Args) {
+fn apply_profile(config: &mut Config, args: &Args) -> anyhow::Result<()> {
     if args.full {
         enable_all_modules(config);
     } else if args.quick {
         enable_quick_modules(config);
     } else if let Some(ref modules) = args.modules {
-        enable_selected_modules(config, modules);
+        enable_selected_modules(config, modules)?;
     }
+    Ok(())
 }
+
+/// Turn off everything that actively probes or brute-forces the target.
+fn apply_safe_mode(config: &mut Config) {
+    config.modules.portscan.enabled = false;
+    config.modules.secrets.enabled = false;
+    config.modules.nmap.enabled = false;
+    config.modules.nuclei.enabled = false;
+    config.modules.testssl.enabled = false;
+    config.modules.cms.enabled = false;
+    config.modules.cmsenum.enabled = false;
+    config.modules.webvulns.check_sensitive_files = false;
+    config.modules.webvulns.check_trace = false;
+    config.modules.webvulns.check_open_redirect = false;
+}
+
+const KNOWN_MODULES: &[&str] = &[
+    "recon", "portscan", "web", "secrets", "tlsaudit", "webvulns", "cms", "cmsenum", "nmap",
+    "nuclei", "testssl",
+];
 
 fn enable_all_modules(config: &mut Config) {
     config.modules.recon.enabled = true;
@@ -96,8 +115,21 @@ fn enable_quick_modules(config: &mut Config) {
     config.modules.testssl.enabled = false;
 }
 
-fn enable_selected_modules(config: &mut Config, modules: &[String]) {
+fn enable_selected_modules(config: &mut Config, modules: &[String]) -> anyhow::Result<()> {
     let wanted: HashSet<String> = modules.iter().map(|m| m.trim().to_lowercase()).collect();
+    let mut unknown: Vec<&str> = wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|m| !KNOWN_MODULES.contains(m))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable();
+        anyhow::bail!(
+            "unknown module(s): {} (valid: {})",
+            unknown.join(", "),
+            KNOWN_MODULES.join(", ")
+        );
+    }
     config.modules.recon.enabled = wanted.contains("recon");
     config.modules.portscan.enabled = wanted.contains("portscan");
     config.modules.web.enabled = wanted.contains("web");
@@ -109,6 +141,7 @@ fn enable_selected_modules(config: &mut Config, modules: &[String]) {
     config.modules.nmap.enabled = wanted.contains("nmap");
     config.modules.nuclei.enabled = wanted.contains("nuclei");
     config.modules.testssl.enabled = wanted.contains("testssl");
+    Ok(())
 }
 
 fn init_logger(verbose: u8) {
@@ -152,7 +185,7 @@ mod tests {
         args.full = true;
 
         let mut config = all_disabled_config();
-        apply_profile(&mut config, &args);
+        apply_profile(&mut config, &args).unwrap();
 
         assert!(config.modules.recon.enabled);
         assert!(config.modules.portscan.enabled);
@@ -172,7 +205,7 @@ mod tests {
         args.quick = true;
 
         let mut config = all_disabled_config();
-        apply_profile(&mut config, &args);
+        apply_profile(&mut config, &args).unwrap();
 
         assert!(config.modules.recon.enabled);
         assert!(config.modules.web.enabled);
@@ -194,7 +227,7 @@ mod tests {
         args.modules = Some(vec!["recon".to_string(), "nmap".to_string()]);
 
         let mut config = all_disabled_config();
-        apply_profile(&mut config, &args);
+        apply_profile(&mut config, &args).unwrap();
 
         assert!(config.modules.recon.enabled);
         assert!(config.modules.nmap.enabled);
@@ -204,10 +237,40 @@ mod tests {
     }
 
     #[test]
+    fn unknown_module_names_are_rejected() {
+        let mut args = args_with_target();
+        args.modules = Some(vec!["webvuln".to_string(), "tls".to_string()]);
+        let err = apply_profile(&mut all_disabled_config(), &args).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("tls") && msg.contains("webvuln"), "{}", msg);
+    }
+
+    #[test]
+    fn safe_mode_disables_intrusive_checks_even_with_full() {
+        let mut args = args_with_target();
+        args.full = true;
+        let mut config = all_disabled_config();
+        apply_profile(&mut config, &args).unwrap();
+        apply_safe_mode(&mut config);
+
+        assert!(!config.modules.portscan.enabled);
+        assert!(!config.modules.secrets.enabled);
+        assert!(!config.modules.nmap.enabled);
+        assert!(!config.modules.nuclei.enabled);
+        assert!(!config.modules.testssl.enabled);
+        assert!(!config.modules.cms.enabled);
+        assert!(!config.modules.cmsenum.enabled);
+        assert!(!config.modules.webvulns.check_sensitive_files);
+        assert!(!config.modules.webvulns.check_trace);
+        assert!(!config.modules.webvulns.check_open_redirect);
+        assert!(config.modules.web.enabled);
+    }
+
+    #[test]
     fn no_profile_uses_config_defaults() {
         let args = args_with_target();
         let mut config = all_disabled_config();
-        apply_profile(&mut config, &args);
+        apply_profile(&mut config, &args).unwrap();
 
         // Without --full/--quick/--modules the config is left as loaded.
         assert!(!config.modules.recon.enabled);

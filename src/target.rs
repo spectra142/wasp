@@ -18,6 +18,8 @@ impl Target {
         // us correct handling of IPv6 brackets and explicit ports for free.
         let url = if trimmed.contains("://") {
             Url::parse(trimmed)
+        } else if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+            Url::parse(&format!("http://[{}]/", trimmed))
         } else {
             Url::parse(&format!("http://{}/", trimmed))
         }
@@ -131,6 +133,15 @@ mod tests {
         assert_eq!(t.host(), "::1");
         assert_eq!(t.address(), "[::1]:8080");
         assert_eq!(t.to_string(), "[::1]:8080");
+    }
+
+    #[test]
+    fn parse_bare_ipv6() {
+        let t = Target::parse("2001:db8::1").unwrap();
+        assert!(matches!(t.host, Host::Ipv6(_)));
+        assert!(t.port.is_none());
+        assert_eq!(t.to_string(), "[2001:db8::1]");
+        assert_eq!(Target::parse("::1").unwrap().host(), "::1");
     }
 
     #[test]

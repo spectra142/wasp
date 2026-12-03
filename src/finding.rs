@@ -121,12 +121,17 @@ pub fn deduplicate_findings(findings: Vec<Finding>) -> Vec<Finding> {
 }
 
 fn extract_url(finding: &Finding) -> Option<String> {
-    let haystack = format!("{}\n{}", finding.description, finding.evidence.join("\n"));
-
-    // Prefer an explicit "URL:" label if present.
-    if let Some(cap) = URL_LABEL_RE.captures(&haystack) {
+    // Prefer an explicit "URL:" label written by a module at the start of an
+    // evidence entry. Labels elsewhere may come from target-controlled bodies.
+    if let Some(cap) = finding
+        .evidence
+        .iter()
+        .find_map(|ev| URL_LABEL_RE.captures(ev))
+    {
         return cap.get(1).map(|m| m.as_str().to_string());
     }
+
+    let haystack = format!("{}\n{}", finding.description, finding.evidence.join("\n"));
 
     // Fall back to the first absolute URL in the description or evidence.
     URL_RE
@@ -155,6 +160,15 @@ fn category_for(finding: &Finding) -> String {
     {
         // Collapse overlapping secrets/webvulns "exposed path" reports.
         "exposed_path".to_string()
+    } else if title.starts_with("Cookie missing") {
+        // One finding per cookie name, not per URL.
+        let cookie = finding
+            .evidence
+            .iter()
+            .find_map(|ev| COOKIE_RE.captures(ev))
+            .and_then(|cap| cap.get(1))
+            .map_or("", |m| m.as_str());
+        format!("{}|{}", title, cookie)
     } else {
         // Everything else is keyed by its title.
         title.clone()
@@ -162,7 +176,11 @@ fn category_for(finding: &Finding) -> String {
 }
 
 static URL_LABEL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?im)URL:\s*(https?://\S+)").unwrap());
+    LazyLock::new(|| Regex::new(r"\AURL: *(https?://\S+)").unwrap());
+
+/// Matches web.rs cookie evidence: `URL: <url> | Cookie: <name>=...`.
+static COOKIE_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\AURL: *\S+ \| Cookie: *([^=;\s]+)").unwrap());
 
 static URL_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"https?://[^\s<>\"'\)]+"#).unwrap());
 
@@ -267,5 +285,43 @@ mod dedup_tests {
 
         let deduped = deduplicate_findings(vec![secrets, webvulns]);
         assert_eq!(deduped.len(), 1);
+    }
+
+    #[test]
+    fn url_label_in_response_body_does_not_merge_exposed_paths() {
+        let exposed = |path: &str| {
+            Finding::new(
+                "secrets",
+                &format!("Exposed path found: {}", path),
+                Severity::High,
+                &format!("http://example.com/{} returned HTTP 200 OK", path),
+            )
+            .with_evidence("First 256 chars:\nurl: https://db.internal/\n")
+        };
+        let deduped = deduplicate_findings(vec![
+            exposed("config.yml"),
+            exposed("application.yml"),
+            exposed("docker-compose.yml"),
+        ]);
+        assert_eq!(deduped.len(), 3);
+    }
+
+    #[test]
+    fn keeps_cookie_findings_for_different_cookies() {
+        let cookie = |url: &str, raw: &str| {
+            Finding::new(
+                "web",
+                "Cookie missing HttpOnly flag",
+                Severity::Medium,
+                "No HttpOnly",
+            )
+            .with_evidence(format!("URL: {} | Cookie: {}", url, raw))
+        };
+        let deduped = deduplicate_findings(vec![
+            cookie("http://example.com/", "session=abc; Path=/"),
+            cookie("http://example.com/", "csrftoken=def"),
+            cookie("https://example.com/", "session=abc; Secure"),
+        ]);
+        assert_eq!(deduped.len(), 2);
     }
 }

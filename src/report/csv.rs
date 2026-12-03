@@ -23,21 +23,34 @@ pub fn write(report: &Report, path: &Path) -> Result<()> {
 
     for finding in &report.findings {
         writer
-            .write_record([
-                &report.target,
-                &finding.module,
-                &finding.title,
-                &finding.severity.to_string(),
-                &finding.description,
-                &finding.evidence.join("\n"),
-                &finding.remediation,
-                &finding.timestamp.to_rfc3339(),
-            ])
+            .write_record(
+                [
+                    report.target.as_str(),
+                    &finding.module,
+                    &finding.title,
+                    &finding.severity.to_string(),
+                    &finding.description,
+                    &finding.evidence.join("\n"),
+                    &finding.remediation,
+                    &finding.timestamp.to_rfc3339(),
+                ]
+                .map(neutralize_formula),
+            )
             .context("failed to write CSV row")?;
     }
 
     writer.flush().context("failed to flush CSV writer")?;
     Ok(())
+}
+
+/// Prefix cells that a spreadsheet would read as a formula with `'` (OWASP CSV
+/// injection guidance).
+fn neutralize_formula(cell: &str) -> String {
+    if cell.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{}", cell)
+    } else {
+        cell.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -75,6 +88,20 @@ mod tests {
         assert!(content.contains("high"));
         assert!(content.contains("Strict-Transport-Security: absent"));
         assert!(content.contains("Enable HSTS."));
+    }
+
+    #[test]
+    fn formula_cells_are_neutralized() {
+        assert_eq!(
+            neutralize_formula("-----BEGIN RSA PRIVATE KEY-----"),
+            "'-----BEGIN RSA PRIVATE KEY-----"
+        );
+        assert_eq!(
+            neutralize_formula("=HYPERLINK(\"x\")"),
+            "'=HYPERLINK(\"x\")"
+        );
+        assert_eq!(neutralize_formula("@SUM(A1)"), "'@SUM(A1)");
+        assert_eq!(neutralize_formula("plain text"), "plain text");
     }
 
     #[test]
