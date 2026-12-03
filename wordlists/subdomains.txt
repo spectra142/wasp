@@ -48,7 +48,7 @@ postgres
 mongo
 redis
 elastic
-ekibana
+kibana
 grafana
 prometheus
 jenkins

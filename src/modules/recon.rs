@@ -53,10 +53,14 @@ impl Module for Recon {
 }
 
 fn resolver() -> Result<TokioAsyncResolver> {
-    Ok(TokioAsyncResolver::tokio(
-        ResolverConfig::default(),
-        ResolverOpts::default(),
-    ))
+    // System resolver first so internal / split-horizon names resolve like
+    // they do for the HTTP modules; public defaults only as a fallback.
+    Ok(
+        TokioAsyncResolver::tokio_from_system_conf().unwrap_or_else(|e| {
+            debug!("system resolver config unavailable ({}); using defaults", e);
+            TokioAsyncResolver::tokio(ResolverConfig::default(), ResolverOpts::default())
+        }),
+    )
 }
 
 async fn dns_records(target: &Target, config: &Config) -> Result<Vec<Finding>> {
@@ -146,7 +150,7 @@ async fn whois(target: &Target, config: &Config) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
 
     let domain = match &target.host {
-        Host::Domain(d) => d.clone(),
+        Host::Domain(d) => registrable_domain(d),
         Host::Ipv4(_) | Host::Ipv6(_) => {
             debug!("WHOIS skipped for IP target");
             return Ok(findings);
@@ -174,7 +178,9 @@ async fn whois(target: &Target, config: &Config) -> Result<Vec<Finding>> {
         iana_text
     };
 
-    if !text.trim().is_empty() {
+    if is_whois_no_match(&text) {
+        debug!("WHOIS returned no match for {}", domain);
+    } else if !text.trim().is_empty() {
         findings.push(
             Finding::new(
                 "recon",
@@ -187,6 +193,42 @@ async fn whois(target: &Target, config: &Config) -> Result<Vec<Finding>> {
     }
 
     Ok(findings)
+}
+
+/// Reduce a hostname to the domain a registry knows about (app.example.com ->
+/// example.com, www.example.co.uk -> example.co.uk).
+/// shortcut: heuristic second-level list, not the Public Suffix List; upgrade
+/// to a PSL crate if unusual suffixes (e.g. city.state.us) matter.
+fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host;
+    }
+    let tld = labels[labels.len() - 1];
+    let sld = labels[labels.len() - 2];
+    let keep = if tld.len() == 2
+        && matches!(
+            sld,
+            "co" | "com" | "net" | "org" | "gov" | "edu" | "ac" | "or" | "ne" | "go" | "gob"
+        ) {
+        3
+    } else {
+        2
+    };
+    labels[labels.len() - keep..].join(".")
+}
+
+fn is_whois_no_match(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "no match for",
+        "domain not found",
+        "no data found",
+        "no entries found",
+    ]
+    .iter()
+    .any(|p| lower.contains(p))
 }
 
 async fn query_whois_server(server: &str, domain: &str, dur: Duration) -> String {
@@ -236,9 +278,10 @@ fn extract_whois_referral(text: &str) -> Option<String> {
     None
 }
 
-/// Probe a few unlikely subdomains. If they all resolve to the same IP, the
-/// target likely has a wildcard DNS record and brute-force would produce false
-/// positives for every word in the wordlist.
+/// Probe a few unlikely subdomains. If they all resolve, the target has a
+/// wildcard DNS record and brute-force would produce false positives for every
+/// word in the wordlist. IPs are not compared: round-robin and CDN wildcards
+/// return different or reordered addresses per query.
 async fn detect_wildcard_dns(domain: &str, config: &Config) -> Option<String> {
     let resolver = match resolver() {
         Ok(r) => Arc::new(r),
@@ -257,26 +300,20 @@ async fn detect_wildcard_dns(domain: &str, config: &Config) -> Option<String> {
         .map(|i| format!("wasp-wildcard-{}-{}-{}.{}", pid, now, i, domain))
         .collect();
 
-    let mut first_ip: Option<String> = None;
+    let mut seen = std::collections::BTreeSet::new();
     for probe in &probes {
         match timeout(dur, resolver.lookup_ip(probe)).await {
-            Ok(Ok(ips)) => {
-                let addrs: Vec<String> = ips.iter().map(|ip| ip.to_string()).collect();
-                if addrs.is_empty() {
-                    return None;
-                }
-                let representative = addrs.join(", ");
-                match &first_ip {
-                    None => first_ip = Some(representative),
-                    Some(ip) if *ip == representative => {}
-                    Some(_) => return None,
-                }
-            }
+            Ok(Ok(ips)) if ips.iter().next().is_some() => seen.extend(ips.iter()),
             _ => return None,
         }
     }
 
-    first_ip
+    Some(
+        seen.iter()
+            .map(|ip| ip.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
 }
 
 async fn subdomain_bruteforce(target: &Target, config: &Config) -> Result<Vec<Finding>> {
@@ -321,15 +358,11 @@ async fn subdomain_bruteforce(target: &Target, config: &Config) -> Result<Vec<Fi
     }
 
     let resolver = Arc::new(resolver()?);
-    let semaphore = config
-        .scanner
-        .concurrency_semaphore
-        .clone()
-        .unwrap_or_else(|| {
-            Arc::new(tokio::sync::Semaphore::new(
-                config.scanner.concurrency.max(1),
-            ))
-        });
+    // Own semaphore: the scanner already holds a permit of the global one for
+    // this module, so sharing it deadlocks when -r <= module count.
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        config.scanner.concurrency.max(1),
+    ));
     let dur = config.timeout();
     let mut handles = Vec::new();
 
@@ -479,4 +512,27 @@ async fn tech_fingerprint(target: &Target, config: &Config) -> Result<Vec<Findin
     }
 
     Ok(findings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registrable_domain_strips_subdomains() {
+        assert_eq!(registrable_domain("app.example.com"), "example.com");
+        assert_eq!(registrable_domain("example.com"), "example.com");
+        assert_eq!(registrable_domain("a.b.example.co.uk"), "example.co.uk");
+        assert_eq!(registrable_domain("localhost"), "localhost");
+    }
+
+    #[test]
+    fn whois_no_match_is_detected() {
+        assert!(is_whois_no_match(
+            "No match for \"APP.EXAMPLE.COM\".\r\n>>> Last update"
+        ));
+        assert!(!is_whois_no_match(
+            "Domain Name: EXAMPLE.COM\r\nRegistrar: X"
+        ));
+    }
 }

@@ -1,10 +1,11 @@
 use crate::config::Config;
 use crate::finding::{Finding, Severity};
+use crate::modules::webvulns::{content_plausible, is_soft_404, soft_404_baseline};
 use crate::modules::Module;
 use crate::target::Target;
 use anyhow::Result;
 use async_trait::async_trait;
-use log::debug;
+use log::warn;
 use regex::Regex;
 use std::collections::HashSet;
 use std::fs;
@@ -36,11 +37,12 @@ impl Module for Secrets {
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>(),
             Err(e) => {
-                debug!(
+                // Keep going: the embedded API endpoint list is still probed.
+                warn!(
                     "failed to read exposed paths wordlist {:?}: {}",
                     path_wordlist, e
                 );
-                return Ok(findings);
+                Vec::new()
             }
         };
 
@@ -56,17 +58,25 @@ impl Module for Secrets {
 
         let secret_patterns = secret_patterns();
         let endpoint_regexes = endpoint_extraction_regexes();
-        let semaphore = config
-            .scanner
-            .concurrency_semaphore
-            .clone()
-            .unwrap_or_else(|| {
-                Arc::new(tokio::sync::Semaphore::new(
-                    config.scanner.concurrency.max(1),
-                ))
-            });
+        // Own semaphore: the scanner already holds a permit of the global one
+        // for this module, so sharing it deadlocks when -r <= module count.
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(
+            config.scanner.concurrency.max(1),
+        ));
         let check_https = config.modules.secrets.check_https;
         let check_http = config.modules.secrets.check_http;
+        let https_baseline = if check_https {
+            soft_404_baseline(&client, &format!("https://{}/", host)).await
+        } else {
+            None
+        };
+        let http_baseline = if check_http {
+            soft_404_baseline(&client, &format!("http://{}/", host)).await
+        } else {
+            None
+        };
+        let https_baseline = Arc::new(https_baseline);
+        let http_baseline = Arc::new(http_baseline);
         let enable_body_regex = config.modules.secrets.enable_body_regex;
         let mut handles = Vec::new();
 
@@ -88,6 +98,11 @@ impl Module for Secrets {
                 let patterns = secret_patterns.clone();
                 let extractors = endpoint_regexes.clone();
                 let path_str = path.clone();
+                let baseline = if url.starts_with("https://") {
+                    Arc::clone(&https_baseline)
+                } else {
+                    Arc::clone(&http_baseline)
+                };
                 let handle = tokio::spawn(async move {
                     let _permit = permit;
                     let resp = match client.get(&url).send().await {
@@ -104,6 +119,11 @@ impl Module for Secrets {
                         Ok(b) => b,
                         Err(_) => return None,
                     };
+                    if is_soft_404(&body, baseline.as_deref())
+                        || !content_plausible(&path_str, &body)
+                    {
+                        return None;
+                    }
 
                     let mut findings = Vec::new();
 
@@ -220,7 +240,7 @@ fn secret_patterns() -> Vec<(&'static str, Regex)> {
         ),
         (
             "AWS Secret Access Key",
-            Regex::new(r#"['\"\s](?:aws_secret_access_key|aws_secret)\s*[=:]\s*['\"]([A-Za-z0-9/+=]{40})['\"]"#).unwrap(),
+            Regex::new(r#"(?i)(?:^|[^A-Za-z0-9_])(?:aws_secret_access_key|aws_secret)\s*[=:]\s*['\"]?([A-Za-z0-9/+=]{40})['\"]?"#).unwrap(),
         ),
         (
             "GitHub Token",
@@ -252,7 +272,7 @@ fn secret_patterns() -> Vec<(&'static str, Regex)> {
         ),
         (
             "Generic API Key",
-            Regex::new(r#"(?i)(?:api[_-]?key|apikey|api_token)\s*[=:]\s*['\"]([a-z0-9_\-]{16,})['\"]"#).unwrap(),
+            Regex::new(r#"(?i)(?:api[_-]?key|apikey|api_token)\s*[=:]\s*['\"]?([a-z0-9_\-]{16,})['\"]?"#).unwrap(),
         ),
     ]
 }
@@ -299,13 +319,6 @@ fn extract_links_and_endpoints(body: &str, regexes: &[Regex]) -> Vec<String> {
 }
 
 fn secret_severity(name: &str, matched: &str) -> Severity {
-    let lower = matched.to_lowercase();
-    let is_localhost = lower.contains("localhost")
-        || lower.contains("127.0.0.1")
-        || lower.contains("::1")
-        || lower.contains(".local")
-        || lower.contains("@/");
-
     match name {
         "AWS Secret Access Key"
         | "GitHub Token"
@@ -314,21 +327,38 @@ fn secret_severity(name: &str, matched: &str) -> Severity {
         | "Slack Webhook"
         | "Private Key" => Severity::Critical,
         "AWS Access Key ID" => Severity::High,
-        "Database URL" => {
-            if is_localhost {
-                Severity::Medium
-            } else {
-                Severity::Critical
-            }
-        }
+        "Database URL" => database_url_severity(matched),
         "JSON Web Token" | "Generic API Key" => Severity::High,
         _ => Severity::High,
     }
 }
 
+/// Critical only when the URL carries a password for a non-local host.
+fn database_url_severity(matched: &str) -> Severity {
+    match url::Url::parse(matched) {
+        Ok(u) if u.password().is_some() => {
+            let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+            let local = host.is_empty()
+                || host == "localhost"
+                || host == "127.0.0.1"
+                || host == "[::1]"
+                || host.ends_with(".local");
+            if local {
+                Severity::Medium
+            } else {
+                Severity::Critical
+            }
+        }
+        _ => Severity::Low,
+    }
+}
+
 fn path_severity(path: &str) -> Severity {
     let p = path.to_ascii_lowercase();
-    if p.contains(".env")
+    if p.starts_with(".well-known/") {
+        // Published metadata (e.g. openid-configuration), not a leak.
+        Severity::Low
+    } else if p.contains(".env")
         || p.contains("id_rsa")
         || p.contains("id_dsa")
         || p.contains("config")
@@ -408,6 +438,58 @@ mod tests {
         assert!(re.is_match("DATABASE_URL=postgresql://user:pass@db.example.com:5432/app"));
         assert!(re.is_match("MONGODB_URI=mongodb+srv://user:pass@cluster.mongodb.net/db"));
         assert!(re.is_match("REDIS_URL=redis://localhost:6379/0"));
+    }
+
+    #[test]
+    fn aws_secret_regex_matches_dotenv_form() {
+        let patterns = secret_patterns();
+        let (_, re) = patterns
+            .iter()
+            .find(|(n, _)| *n == "AWS Secret Access Key")
+            .unwrap();
+        assert!(re.is_match("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(
+            re.is_match("x\naws_secret_access_key = \"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"")
+        );
+        assert!(!re.is_match("MY_AWS_SECRETX=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+    }
+
+    #[test]
+    fn generic_api_key_matches_unquoted() {
+        let patterns = secret_patterns();
+        let (_, re) = patterns
+            .iter()
+            .find(|(n, _)| *n == "Generic API Key")
+            .unwrap();
+        assert!(re.is_match("API_KEY=abcdef0123456789abcd"));
+    }
+
+    #[test]
+    fn database_url_needs_credentials_for_critical() {
+        assert_eq!(
+            secret_severity("Database URL", "redis://cache:6379"),
+            Severity::Low
+        );
+        assert_eq!(
+            secret_severity("Database URL", "mongodb://db.example.com/app"),
+            Severity::Low
+        );
+        assert_eq!(
+            secret_severity("Database URL", "postgres://u:p@db.locality.com/app"),
+            Severity::Critical
+        );
+        assert_eq!(
+            secret_severity("Database URL", "postgres://u:p@db.local/app"),
+            Severity::Medium
+        );
+    }
+
+    #[test]
+    fn well_known_path_is_low() {
+        assert_eq!(
+            path_severity(".well-known/openid-configuration"),
+            Severity::Low
+        );
     }
 
     #[test]

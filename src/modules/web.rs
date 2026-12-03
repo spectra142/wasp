@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::finding::{Finding, Severity};
 use crate::modules::Module;
 use crate::target::Target;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use async_trait::async_trait;
 use log::debug;
 use reqwest::{Client, Response};
@@ -235,7 +235,7 @@ fn check_https_redirect(resp: &Response, requested_url: &str) -> Vec<Finding> {
 async fn check_tls_certificate(target: &Target, config: &Config) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let host = target.host();
-    let addr = target.address();
+    let addr = tls_address(target);
     let dur = config.timeout();
 
     let server_name = match &target.host {
@@ -245,93 +245,127 @@ async fn check_tls_certificate(target: &Target, config: &Config) -> Result<Vec<F
             .map_err(|e| anyhow::anyhow!("invalid server name '{}': {}", host, e))?,
     };
 
+    // No certificate is seen when TCP fails, so that is not a trust finding.
+    let stream = match timeout(dur, TcpStream::connect(&addr)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => {
+            debug!("TLS check skipped: TCP connect to {} failed: {}", addr, e);
+            return Ok(findings);
+        }
+        Err(_) => {
+            debug!("TLS check skipped: TCP connect to {} timed out", addr);
+            return Ok(findings);
+        }
+    };
+
     // The detailed certificate evaluation (expiry, self-signed, SANs, signature
     // algorithms, etc.) lives in the tlsaudit module. Web only reports whether
     // TLS is reachable and whether the chain is trusted, avoiding duplicate
     // findings when both modules are enabled.
-    if config.scanner.verify_tls_certificates {
-        match check_tls_trust(&addr, &server_name, dur).await {
-            Ok(()) => {
-                findings.push(
-                    Finding::new(
-                        "web",
-                        "TLS certificate chain trusted",
-                        Severity::Info,
-                        "The server's TLS certificate chain validated against the system's root store",
-                    )
-                    .with_remediation("No action required; the certificate is trusted."),
-                );
-            }
-            Err(e) => {
-                findings.push(
-                    Finding::new(
-                        "web",
-                        "TLS certificate chain not trusted",
-                        Severity::High,
-                        "The server's TLS certificate chain failed validation",
-                    )
-                    .with_evidence(format!("Error: {}", e))
-                    .with_remediation(
-                        "Install a valid certificate from a trusted CA, or import the issuing CA into the scanner's trust store.",
-                    ),
-                );
-            }
-        }
+    let verify = config.scanner.verify_tls_certificates;
+    let connector = if verify {
+        crate::tls::build_verified_connector()?
     } else {
-        // When verification is disabled, at least confirm that TLS is available.
-        match check_tls_available(&addr, &server_name, dur).await {
-            Ok(()) => {
-                findings.push(
-                    Finding::new(
-                        "web",
-                        "TLS endpoint reachable",
-                        Severity::Info,
-                        "The target accepted a TLS handshake",
-                    )
-                    .with_remediation(
-                        "Use tlsaudit for detailed certificate, version, and cipher findings.",
-                    ),
-                );
-            }
-            Err(e) => {
-                debug!("TLS availability check failed for {}: {}", addr, e);
-            }
+        crate::tls::build_unverified_connector()?
+    };
+    match timeout(dur, connector.connect(server_name, stream)).await {
+        Ok(Ok(_)) if verify => {
+            findings.push(
+                Finding::new(
+                    "web",
+                    "TLS certificate chain trusted",
+                    Severity::Info,
+                    "The server's TLS certificate chain validated against the system's root store",
+                )
+                .with_remediation("No action required; the certificate is trusted."),
+            );
         }
+        Ok(Ok(_)) => {
+            findings.push(
+                Finding::new(
+                    "web",
+                    "TLS endpoint reachable",
+                    Severity::Info,
+                    "The target accepted a TLS handshake",
+                )
+                .with_remediation(
+                    "Use tlsaudit for detailed certificate, version, and cipher findings.",
+                ),
+            );
+        }
+        Ok(Err(e)) if verify && is_certificate_error(&e) => {
+            findings.push(
+                Finding::new(
+                    "web",
+                    "TLS certificate chain not trusted",
+                    Severity::High,
+                    "The server's TLS certificate chain failed validation",
+                )
+                .with_evidence(format!("Error: {}", e))
+                .with_remediation(
+                    "Install a valid certificate from a trusted CA, or import the issuing CA into the scanner's trust store.",
+                ),
+            );
+        }
+        Ok(Err(e)) => debug!("TLS handshake with {} failed: {}", addr, e),
+        Err(_) => debug!("TLS handshake with {} timed out", addr),
     }
 
     Ok(findings)
 }
 
-async fn check_tls_available(
-    addr: &str,
-    server_name: &ServerName<'static>,
-    dur: std::time::Duration,
-) -> Result<()> {
-    let connector = crate::tls::build_unverified_connector()?;
-    let stream = timeout(dur, TcpStream::connect(addr))
-        .await
-        .map_err(|_| anyhow::anyhow!("TCP connect timed out"))?
-        .context("TCP connect failed")?;
-    timeout(dur, connector.connect(server_name.clone(), stream))
-        .await
-        .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))?
-        .context("TLS handshake failed")?;
-    Ok(())
+/// host:port for the TLS check; 443 when the target has no explicit port.
+fn tls_address(target: &Target) -> String {
+    let host = match &target.host {
+        url::Host::Ipv6(ip) => format!("[{}]", ip),
+        _ => target.host(),
+    };
+    format!("{}:{}", host, target.port.unwrap_or(443))
 }
 
-async fn check_tls_trust(
-    addr: &str,
-    server_name: &ServerName<'static>,
-    dur: std::time::Duration,
-) -> Result<()> {
-    let connector = crate::tls::build_verified_connector()?;
-    let stream = timeout(dur, TcpStream::connect(addr))
-        .await
-        .map_err(|_| anyhow::anyhow!("TCP connect timed out"))?
-        .context("TCP connect failed")?;
-    timeout(dur, connector.connect(server_name.clone(), stream))
-        .await
-        .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))?
-        .context("TLS handshake failed")?;
-    Ok(())
+/// True when a handshake failed because the server certificate was rejected.
+fn is_certificate_error(e: &std::io::Error) -> bool {
+    matches!(
+        e.get_ref()
+            .and_then(|inner| inner.downcast_ref::<rustls::Error>()),
+        Some(rustls::Error::InvalidCertificate(_))
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_address_defaults_to_443() {
+        assert_eq!(
+            tls_address(&Target::parse("example.com").unwrap()),
+            "example.com:443"
+        );
+        assert_eq!(
+            tls_address(&Target::parse("https://example.com").unwrap()),
+            "example.com:443"
+        );
+        assert_eq!(tls_address(&Target::parse("[::1]").unwrap()), "[::1]:443");
+        assert_eq!(
+            tls_address(&Target::parse("example.com:8443").unwrap()),
+            "example.com:8443"
+        );
+    }
+
+    #[test]
+    fn only_certificate_errors_count_as_untrusted() {
+        let cert = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert!(is_certificate_error(&cert));
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert!(!is_certificate_error(&refused));
+        let alert = std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+        );
+        assert!(!is_certificate_error(&alert));
+    }
 }
