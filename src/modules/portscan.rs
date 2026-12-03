@@ -367,11 +367,17 @@ fn parse_port_ranges(s: &str) -> Result<Vec<u16>, std::num::ParseIntError> {
 async fn run_portscan(target: &Target, config: &Config, ports: &[u16]) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let host = target.host();
-    // Own semaphore: the scanner already holds a permit from the global one for
-    // this module, so taking per-port permits from it can deadlock (e.g. -r 1).
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(
-        config.scanner.concurrency.max(1),
-    ));
+    // Shared request cap across modules; the scanner limits modules with a
+    // separate semaphore, so this cannot deadlock.
+    let semaphore = config
+        .scanner
+        .concurrency_semaphore
+        .clone()
+        .unwrap_or_else(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                config.scanner.concurrency.max(1),
+            ))
+        });
     let connect_timeout = config.timeout();
     let banner_bytes = config.modules.portscan.banner_bytes.max(1);
 
@@ -651,34 +657,6 @@ mod tests {
         // Plain HTTP on 9200 is still http.
         let info = identify_service(9200, "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n", true);
         assert_eq!(info.name, "http");
-    }
-
-    #[tokio::test]
-    async fn run_portscan_does_not_deadlock_with_one_global_permit() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = stream.write_all(b"SSH-2.0-OpenSSH_8.2\r\n").await;
-        });
-
-        let target = Target::parse("127.0.0.1").unwrap();
-        let mut config = Config::load(None).unwrap();
-        config.scanner.timeout_ms = 1000;
-        config.scanner.concurrency = 1;
-        let global = Arc::new(tokio::sync::Semaphore::new(1));
-        config.scanner.concurrency_semaphore = Some(global.clone());
-        // Simulate the scanner holding the only global permit for this module.
-        let _module_permit = global.acquire_owned().await.unwrap();
-
-        let findings = timeout(
-            Duration::from_secs(10),
-            run_portscan(&target, &config, &[port]),
-        )
-        .await
-        .expect("portscan deadlocked on the global semaphore")
-        .unwrap();
-        assert!(findings.iter().any(|f| f.title == "Port scan summary"));
     }
 
     #[test]

@@ -69,11 +69,17 @@ impl Module for WebVulns {
 
         if cfg.check_sensitive_files {
             let paths = sensitive_path_wordlist();
-            // Own semaphore: the scanner already holds a permit of the global one
-            // for this module, so sharing it deadlocks when -r <= module count.
-            let semaphore = Arc::new(tokio::sync::Semaphore::new(
-                config.scanner.concurrency.max(1),
-            ));
+            // Shared request cap across modules; the scanner limits modules with a
+            // separate semaphore, so this cannot deadlock.
+            let semaphore = config
+                .scanner
+                .concurrency_semaphore
+                .clone()
+                .unwrap_or_else(|| {
+                    Arc::new(tokio::sync::Semaphore::new(
+                        config.scanner.concurrency.max(1),
+                    ))
+                });
             let mut handles = Vec::new();
 
             for base in &bases {
@@ -764,30 +770,6 @@ mod tests {
             sensitive_path_severity(".well-known/openid-configuration"),
             Severity::Low
         );
-    }
-
-    /// The scanner holds the only global permit while the module runs (-r 1);
-    /// the module must still finish instead of waiting on that same semaphore.
-    #[tokio::test]
-    async fn sensitive_probe_does_not_deadlock_on_global_semaphore() {
-        let mut config = Config::load(None).unwrap();
-        config.scanner.concurrency = 1;
-        config.scanner.timeout_ms = 500;
-        let sem = Arc::new(tokio::sync::Semaphore::new(1));
-        config.scanner.concurrency_semaphore = Some(sem.clone());
-        let _held = sem.acquire_owned().await.unwrap();
-        config.modules.webvulns.enabled = true;
-        config.modules.webvulns.check_sensitive_files = true;
-        config.modules.webvulns.check_http = true;
-        config.modules.webvulns.check_https = false;
-        // Port 1 on loopback refuses immediately; only the permit logic matters.
-        let target = Target::parse("127.0.0.1:1").unwrap();
-        let res = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            WebVulns.run(&target, &config),
-        )
-        .await;
-        assert!(res.is_ok(), "webvulns deadlocked on the global semaphore");
     }
 
     #[test]

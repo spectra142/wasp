@@ -358,11 +358,17 @@ async fn subdomain_bruteforce(target: &Target, config: &Config) -> Result<Vec<Fi
     }
 
     let resolver = Arc::new(resolver()?);
-    // Own semaphore: the scanner already holds a permit of the global one for
-    // this module, so sharing it deadlocks when -r <= module count.
-    let semaphore = Arc::new(tokio::sync::Semaphore::new(
-        config.scanner.concurrency.max(1),
-    ));
+    // Shared request cap across modules; the scanner limits modules with a
+    // separate semaphore, so this cannot deadlock.
+    let semaphore = config
+        .scanner
+        .concurrency_semaphore
+        .clone()
+        .unwrap_or_else(|| {
+            Arc::new(tokio::sync::Semaphore::new(
+                config.scanner.concurrency.max(1),
+            ))
+        });
     let dur = config.timeout();
     let mut handles = Vec::new();
 

@@ -58,11 +58,17 @@ impl Module for Secrets {
 
         let secret_patterns = secret_patterns();
         let endpoint_regexes = endpoint_extraction_regexes();
-        // Own semaphore: the scanner already holds a permit of the global one
-        // for this module, so sharing it deadlocks when -r <= module count.
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(
-            config.scanner.concurrency.max(1),
-        ));
+        // Shared request cap across modules; the scanner limits modules with a
+        // separate semaphore, so this cannot deadlock.
+        let semaphore = config
+            .scanner
+            .concurrency_semaphore
+            .clone()
+            .unwrap_or_else(|| {
+                Arc::new(tokio::sync::Semaphore::new(
+                    config.scanner.concurrency.max(1),
+                ))
+            });
         let check_https = config.modules.secrets.check_https;
         let check_http = config.modules.secrets.check_http;
         let https_baseline = if check_https {
