@@ -19,8 +19,6 @@ appsettings.json
 .git/logs/HEAD
 .svn/entries
 .DS_Store
-robots.txt
-sitemap.xml
 admin/
 administrator/
 login/
@@ -48,6 +46,5 @@ actuator/configprops
 .env.bak
 config.bak
 .ssh/id_rsa
-.ssh/id_rsa.pub
 id_rsa
 id_dsa

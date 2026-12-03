@@ -104,7 +104,13 @@ pub fn extract_generator(body: &str) -> Option<String> {
     GENERATOR_RE
         .captures(body)
         .and_then(|caps| caps.get(1).or_else(|| caps.get(2)))
-        .map(|m| m.as_str().trim().to_string())
+        .map(|m| single_line(m.as_str().trim()))
+}
+
+/// Replace control characters (incl. newlines) in target-controlled text so it
+/// cannot break out of a single-line evidence field in rendered reports.
+pub fn single_line(s: &str) -> String {
+    s.replace(char::is_control, " ")
 }
 
 pub fn generator_to_kinds(generator: &str) -> Vec<CmsKind> {
@@ -174,7 +180,9 @@ pub async fn probe_wordpress(client: &Client, base: &str, indicators: &mut Vec<I
     }
 
     if let Some(resp) = fetch(client, &format!("{}wp-admin/", base)).await {
-        if contains_ci(&resp.body, "wp-admin") || contains_ci(&resp.body, "wp-submit") {
+        // Match markers absent from the probe URL so echoed 404 paths don't count.
+        if contains_ci(&resp.body, "wp-submit") || resp.final_url.path().ends_with("/wp-login.php")
+        {
             indicators.push(Indicator {
                 kind: CmsKind::WordPress,
                 evidence: format!("wp-admin/ responded with HTTP {}", resp.status),
@@ -239,9 +247,7 @@ pub async fn probe_drupal(client: &Client, base: &str, indicators: &mut Vec<Indi
     }
 
     if let Some(resp) = fetch(client, &format!("{}sites/default/", base)).await {
-        if resp.status.is_success()
-            && (contains_ci(&resp.body, "Index of") || contains_ci(&resp.body, "sites/default"))
-        {
+        if resp.status.is_success() && contains_ci(&resp.body, "Index of") {
             indicators.push(Indicator {
                 kind: CmsKind::Drupal,
                 evidence: "sites/default/ directory listing exposed".to_string(),
@@ -266,7 +272,8 @@ pub async fn probe_drupal(client: &Client, base: &str, indicators: &mut Vec<Indi
 
 pub async fn probe_joomla(client: &Client, base: &str, indicators: &mut Vec<Indicator>) {
     if let Some(resp) = fetch(client, &format!("{}administrator/", base)).await {
-        if contains_ci(&resp.body, "Joomla") || contains_ci(&resp.body, "form-login") {
+        // "com_login" is the Joomla admin login form's option value; "form-login" is too generic.
+        if contains_ci(&resp.body, "Joomla") || contains_ci(&resp.body, "com_login") {
             indicators.push(Indicator {
                 kind: CmsKind::Joomla,
                 evidence: format!("administrator/ responded with HTTP {}", resp.status),
@@ -371,12 +378,11 @@ pub(crate) static WORDPRESS_BODY_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?i)/wp-content/|/wp-includes/|/wp-json/|/wp-admin/"#).unwrap());
 
 pub(crate) static DRUPAL_BODY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)Drupal\.settings|/sites/default/|jQuery\.extend\(Drupal\.settings|drupal"#)
-        .unwrap()
+    Regex::new(r#"(?i)Drupal\.settings|drupal-settings-json|/sites/default/files/"#).unwrap()
 });
 
 pub(crate) static JOOMLA_BODY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)content=["']Joomla|/media/jui/|/templates/|/administrator/"#).unwrap()
+    Regex::new(r#"(?i)content=["']Joomla|/media/jui/|/media/system/js/"#).unwrap()
 });
 
 #[cfg(test)]
@@ -401,6 +407,59 @@ mod tests {
     fn body_wordpress_indicator() {
         let body = r#"<link rel="stylesheet" href="/wp-content/themes/foo/style.css">"#;
         assert!(WORDPRESS_BODY_RE.is_match(body));
+    }
+
+    #[test]
+    fn body_regexes_ignore_generic_paths() {
+        let wp_theme = r#"<script src="/wp-content/themes/x/templates/a.js"></script><a href="/administrator/">x</a>"#;
+        assert!(!JOOMLA_BODY_RE.is_match(wp_theme));
+        assert!(!DRUPAL_BODY_RE.is_match(r#"<a href="https://drupal.org">Drupal</a>"#));
+        assert!(JOOMLA_BODY_RE.is_match(r#"<script src="/media/system/js/core.js">"#));
+        assert!(DRUPAL_BODY_RE.is_match(
+            r#"<script type="application/json" data-drupal-selector="drupal-settings-json">"#
+        ));
+        assert!(DRUPAL_BODY_RE.is_match(r#"<img src="/sites/default/files/logo.png">"#));
+    }
+
+    #[test]
+    fn generator_value_is_single_line() {
+        let body = "<meta name=\"generator\" content=\"WordPress\n```\n[x](https://evil)\">";
+        let generator_value = extract_generator(body).unwrap();
+        assert!(!generator_value.contains('\n'));
+    }
+
+    #[tokio::test]
+    async fn probes_ignore_echoed_404_paths() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                // Soft-404: 200 for everything, echoing the path.
+                let body = format!("Cannot GET {}", path);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = Client::new();
+        let base = format!("http://127.0.0.1:{}/", port);
+        let mut indicators = Vec::new();
+        probe_wordpress(&client, &base, &mut indicators).await;
+        probe_drupal(&client, &base, &mut indicators).await;
+        probe_joomla(&client, &base, &mut indicators).await;
+        server.abort();
+        let evidence: Vec<&str> = indicators.iter().map(|i| i.evidence.as_str()).collect();
+        assert!(indicators.is_empty(), "{:?}", evidence);
     }
 
     #[test]
