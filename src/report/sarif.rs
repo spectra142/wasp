@@ -108,7 +108,7 @@ fn finding_to_result(finding: &Finding, target: &str) -> SarifResult {
         locations: vec![Location {
             physical_location: PhysicalLocation {
                 artifact_location: ArtifactLocation {
-                    uri: target.to_string(),
+                    uri: target_uri(target),
                 },
             },
         }],
@@ -119,6 +119,16 @@ fn finding_to_result(finding: &Finding, target: &str) -> SarifResult {
             "remediation": finding.remediation,
             "timestamp": finding.timestamp.to_rfc3339(),
         })),
+    }
+}
+
+/// `artifactLocation.uri` must be a valid URI; a bare `host:port` (or IP) is
+/// not, so network targets are expressed as `tcp://host:port/`.
+fn target_uri(target: &str) -> String {
+    if target.contains("://") {
+        target.to_string()
+    } else {
+        format!("tcp://{}/", target)
     }
 }
 
@@ -198,7 +208,7 @@ mod tests {
             .contains("Missing HSTS header"));
         assert_eq!(
             results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
-            "example.com:443"
+            "tcp://example.com:443/"
         );
         assert_eq!(results[0]["properties"]["severity"], "high");
     }
@@ -210,6 +220,20 @@ mod tests {
         assert_eq!(severity_to_sarif_level(Severity::Medium), "warning");
         assert_eq!(severity_to_sarif_level(Severity::Low), "note");
         assert_eq!(severity_to_sarif_level(Severity::Info), "none");
+    }
+
+    #[test]
+    fn target_uri_is_valid_for_ip_targets() {
+        for (target, expected) in [
+            ("127.0.0.1:3000", "tcp://127.0.0.1:3000/"),
+            ("[::1]:8080", "tcp://[::1]:8080/"),
+            ("example.com", "tcp://example.com/"),
+        ] {
+            let uri = target_uri(target);
+            assert_eq!(uri, expected);
+            let parsed = url::Url::parse(&uri).unwrap();
+            assert_eq!(parsed.scheme(), "tcp");
+        }
     }
 
     #[test]

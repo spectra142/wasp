@@ -72,24 +72,53 @@ pub fn write(report: &Report, path: &Path) -> Result<()> {
 
 fn render_finding(finding: &Finding) -> String {
     let mut s = String::new();
-    s.push_str(&format!("### {} ({})\n\n", finding.title, finding.severity));
+    s.push_str(&format!(
+        "### {} ({})\n\n",
+        escape_md(&finding.title),
+        finding.severity
+    ));
     s.push_str(&format!("- **Module:** {}\n", finding.module));
     s.push_str(&format!("- **Severity:** {}\n", finding.severity));
     s.push_str(&format!(
         "- **Timestamp:** {}\n\n",
         finding.timestamp.to_rfc3339()
     ));
-    s.push_str(&format!("{}\n\n", finding.description));
+    s.push_str(&format!("{}\n\n", escape_md(&finding.description)));
     if !finding.evidence.is_empty() {
         s.push_str("#### Evidence\n\n");
         for ev in &finding.evidence {
-            s.push_str(&format!("```\n{}\n```\n\n", ev));
+            // The fence must be longer than any backtick run in the (target-controlled)
+            // evidence, or the evidence could close it early.
+            let longest = ev.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+            let fence = "`".repeat(longest.max(2) + 1);
+            s.push_str(&format!("{fence}\n{ev}\n{fence}\n\n"));
         }
     }
     if !finding.remediation.is_empty() {
-        s.push_str(&format!("**Remediation:** {}\n\n", finding.remediation));
+        s.push_str(&format!(
+            "**Remediation:** {}\n\n",
+            escape_md(&finding.remediation)
+        ));
     }
     s
+}
+
+/// Escape Markdown and HTML metacharacters so finding text renders literally.
+fn escape_md(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '#' | '|' | '!' => {
+                out.push('\\');
+                out.push(c);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -126,6 +155,17 @@ mod tests {
         assert!(content.contains("## Findings"));
         assert!(content.contains("Enable HSTS."));
         assert!(content.contains("Critical"));
+    }
+
+    #[test]
+    fn evidence_cannot_break_out_of_code_fence() {
+        let finding = Finding::new("webvulns", "Verbose <b>error</b>", Severity::Low, "x")
+            .with_evidence("```\n<img src=x onerror=alert(1)>\n[click](javascript:alert(1))");
+        let rendered = render_finding(&finding);
+
+        assert!(rendered.contains("````\n```\n<img"));
+        assert!(rendered.contains("javascript:alert(1))\n````\n"));
+        assert!(rendered.contains("Verbose &lt;b&gt;error&lt;/b&gt;"));
     }
 
     #[test]

@@ -69,6 +69,8 @@ impl Module for WebVulns {
 
         if cfg.check_sensitive_files {
             let paths = sensitive_path_wordlist();
+            // Shared request cap across modules; the scanner limits modules with a
+            // separate semaphore, so this cannot deadlock.
             let semaphore = config
                 .scanner
                 .concurrency_semaphore
@@ -81,15 +83,17 @@ impl Module for WebVulns {
             let mut handles = Vec::new();
 
             for base in &bases {
+                let baseline = Arc::new(soft_404_baseline(&client, base).await);
                 for path in &paths {
                     let permit = semaphore.clone().acquire_owned().await?;
                     let client = client.clone();
                     let path = path.to_string();
                     let base = base.clone();
+                    let baseline = Arc::clone(&baseline);
                     let url = format!("{}{}", base, path.trim_start_matches('/'));
                     let handle = tokio::spawn(async move {
                         let _permit = permit;
-                        check_sensitive_path(&client, &url, &path).await
+                        check_sensitive_path(&client, &url, &path, baseline.as_deref()).await
                     });
                     handles.push(handle);
                 }
@@ -239,7 +243,7 @@ async fn check_open_redirect(client: &Client, base_url: &str) -> Vec<Finding> {
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location").and_then(|v| v.to_str().ok())
                 {
-                    if location.contains("evil.com") || location.starts_with("//evil.com") {
+                    if redirects_to_evil(&url, location) {
                         findings.push(
                             Finding::new(
                                 "webvulns",
@@ -266,6 +270,16 @@ async fn check_open_redirect(client: &Client, base_url: &str) -> Vec<Finding> {
     findings
 }
 
+/// True when `location`, resolved against the request URL, points at evil.com.
+/// A same-origin redirect that merely keeps the payload in its query string
+/// (e.g. an HTTP-to-HTTPS upgrade) does not count.
+fn redirects_to_evil(request_url: &str, location: &str) -> bool {
+    url::Url::parse(request_url)
+        .and_then(|base| base.join(location))
+        .map(|u| u.host_str() == Some("evil.com"))
+        .unwrap_or(false)
+}
+
 /// Probe for HTTP TRACE support.
 ///
 /// TRACE is generally unnecessary and enables cross-site tracing (XST) when
@@ -274,7 +288,13 @@ async fn check_trace(client: &Client, base_url: &str) -> Vec<Finding> {
     let mut findings = Vec::new();
     let url = base_url.trim_end_matches('/').to_string();
 
-    let resp = match client.request(Method::TRACE, &url).send().await {
+    let marker = format!("wasp-trace-{}", std::process::id());
+    let resp = match client
+        .request(Method::TRACE, &url)
+        .header("X-Wasp-Trace", &marker)
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             debug!("TRACE request to {} failed: {}", url, e);
@@ -283,8 +303,14 @@ async fn check_trace(client: &Client, base_url: &str) -> Vec<Finding> {
     };
 
     let status = resp.status();
-    if status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let body = resp.text().await.unwrap_or_default();
+    if status.is_success() && trace_echoed(&content_type, &body, &marker) {
         findings.push(
             Finding::new(
                 "webvulns",
@@ -303,6 +329,15 @@ async fn check_trace(client: &Client, base_url: &str) -> Vec<Finding> {
     }
 
     findings
+}
+
+/// A TRACE response only proves XST when it reflects the request back.
+fn trace_echoed(content_type: &str, body: &str, marker: &str) -> bool {
+    content_type
+        .to_ascii_lowercase()
+        .starts_with("message/http")
+        || body.contains(marker)
+        || body.starts_with("TRACE ")
 }
 
 /// Probe for HTTP OPTIONS support and dangerous allowed methods.
@@ -368,8 +403,13 @@ async fn check_options(client: &Client, base_url: &str) -> Vec<Finding> {
 }
 
 /// Probe a single sensitive path and report it when the server returns a
-/// successful response.
-async fn check_sensitive_path(client: &Client, url: &str, path: &str) -> Option<Finding> {
+/// successful response that is neither a soft 404 nor implausible content.
+async fn check_sensitive_path(
+    client: &Client,
+    url: &str,
+    path: &str,
+    baseline: Option<&str>,
+) -> Option<Finding> {
     let resp = match client.get(url).send().await {
         Ok(r) => r,
         Err(e) => {
@@ -383,8 +423,11 @@ async fn check_sensitive_path(client: &Client, url: &str, path: &str) -> Option<
         return None;
     }
 
-    let severity = sensitive_path_severity(path);
     let body = resp.text().await.unwrap_or_default();
+    if is_soft_404(&body, baseline) || !content_plausible(path, &body) {
+        return None;
+    }
+    let severity = sensitive_path_severity(path);
     let snippet: String = body.chars().take(256).collect();
 
     Some(
@@ -402,6 +445,59 @@ async fn check_sensitive_path(client: &Client, url: &str, path: &str) -> Option<
             "Remove or restrict access to sensitive files, directories, and framework artifacts.",
         ),
     )
+}
+
+/// Fetch a random path that cannot exist. If the server answers it with 2xx it
+/// has a catch-all route, and the body is returned as the soft-404 baseline.
+pub(crate) async fn soft_404_baseline(client: &Client, base_url: &str) -> Option<String> {
+    let url = format!(
+        "{}/wasp-nonexistent-{}-{}",
+        base_url.trim_end_matches('/'),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    resp.text().await.ok()
+}
+
+/// True when `body` looks like the catch-all page captured by
+/// [`soft_404_baseline`]. Small length differences cover per-request nonces.
+pub(crate) fn is_soft_404(body: &str, baseline: Option<&str>) -> bool {
+    match baseline {
+        Some(b) => body == b || body.len().abs_diff(b.len()) <= (b.len() / 50).max(16),
+        None => false,
+    }
+}
+
+/// For well-known files, require content that matches the file format.
+pub(crate) fn content_plausible(path: &str, body: &str) -> bool {
+    let p = path.trim_start_matches('/').to_ascii_lowercase();
+    let trimmed = body.trim_start();
+    if p == ".git/head" {
+        trimmed.starts_with("ref:")
+            || trimmed
+                .get(..40)
+                .is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()))
+    } else if p == ".git/config" {
+        body.contains("[core]")
+    } else if p.starts_with(".env") {
+        body.lines().any(|l| {
+            l.trim().split_once('=').is_some_and(|(k, _)| {
+                let k = k.trim_start_matches("export ").trim();
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            })
+        })
+    } else if p.ends_with("id_rsa") {
+        body.contains("PRIVATE KEY")
+    } else {
+        true
+    }
 }
 
 /// Combined wordlist of sensitive files, backups, configuration artifacts, and
@@ -479,7 +575,10 @@ fn sensitive_path_wordlist() -> Vec<&'static str> {
 
 fn sensitive_path_severity(path: &str) -> Severity {
     let p = path.to_ascii_lowercase();
-    if p.contains(".env")
+    if p.starts_with(".well-known/") {
+        // Published metadata (e.g. openid-configuration), not a leak.
+        Severity::Low
+    } else if p.contains(".env")
         || p.contains(".git")
         || p.contains("backup")
         || p.contains(".sql")
@@ -564,12 +663,13 @@ fn is_verbose_error_page(body: &str) -> bool {
         "sql syntax",
         "exception in",
         "runtime error",
-        "on line ",
+        "on line <b>",
         "/var/www",
-        "c:\\\\",
+        "c:\\",
         "undefined index",
         "fatal error",
-        "warning: ",
+        "warning</b>:",
+        "php warning:",
         "error details",
         "trace information",
     ];
@@ -604,6 +704,72 @@ mod tests {
         ));
         assert!(is_verbose_error_page("Exception in ApplicationController"));
         assert!(!is_verbose_error_page("Page not found"));
+    }
+
+    #[test]
+    fn verbose_error_patterns_windows_paths_and_no_generic_text() {
+        assert!(is_verbose_error_page(
+            "Server Error in '/' Application. C:\\inetpub\\wwwroot\\app.aspx"
+        ));
+        assert!(is_verbose_error_page(
+            "<b>Warning</b>:  include(x.php) in <b>/srv/a.php</b> on line <b>3</b>"
+        ));
+        assert!(!is_verbose_error_page("Warning: this site uses cookies"));
+        assert!(!is_verbose_error_page("Place your order on line 2 below"));
+    }
+
+    #[test]
+    fn open_redirect_requires_external_host() {
+        // Same-origin HTTPS upgrade that keeps the payload in the query.
+        assert!(!redirects_to_evil(
+            "http://host/?redirect=http://evil.com",
+            "https://host/?redirect=http://evil.com"
+        ));
+        assert!(!redirects_to_evil(
+            "http://host/?next=http://evil.com",
+            "/login?next=http://evil.com"
+        ));
+        assert!(redirects_to_evil(
+            "http://host/?url=http://evil.com",
+            "http://evil.com"
+        ));
+        assert!(redirects_to_evil(
+            "https://host/?url=//evil.com",
+            "//evil.com/x"
+        ));
+        assert!(!redirects_to_evil("http://host/", "http://evil.com.host/"));
+    }
+
+    #[test]
+    fn trace_requires_reflection() {
+        assert!(!trace_echoed("text/html", "<html>app</html>", "m-1"));
+        assert!(trace_echoed("message/http", "", "m-1"));
+        assert!(trace_echoed(
+            "text/plain",
+            "TRACE / HTTP/1.1\r\nX-Wasp-Trace: m-1",
+            "m-1"
+        ));
+    }
+
+    #[test]
+    fn soft_404_and_content_checks() {
+        let page = "<html><body>SPA index</body></html>";
+        assert!(is_soft_404(page, Some(page)));
+        assert!(!is_soft_404(page, None));
+        assert!(!is_soft_404(&"x".repeat(5000), Some(page)));
+        assert!(!content_plausible(".git/HEAD", page));
+        assert!(content_plausible(".git/HEAD", "ref: refs/heads/main\n"));
+        assert!(!content_plausible(".env", page));
+        assert!(content_plausible(".env", "# c\nAPP_KEY=abc\n"));
+        assert!(content_plausible("robots.txt", page));
+    }
+
+    #[test]
+    fn well_known_paths_are_low() {
+        assert_eq!(
+            sensitive_path_severity(".well-known/openid-configuration"),
+            Severity::Low
+        );
     }
 
     #[test]

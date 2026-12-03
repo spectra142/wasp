@@ -90,22 +90,53 @@ impl Module for Cms {
     }
 }
 
+/// Build WPScan arguments, carrying over the scanner's TLS, proxy, user agent
+/// and header settings so WPScan sees the target the same way WASP does.
+fn wpscan_args(url: &str, config: &Config) -> Vec<String> {
+    let scanner = &config.scanner;
+    let mut args: Vec<String> = vec!["--url".into(), url.into(), "--format".into(), "json".into()];
+    if !scanner.verify_tls_certificates {
+        args.push("--disable-tls-checks".into());
+    }
+    let proxy = if url.starts_with("https://") {
+        scanner.https_proxy.as_deref()
+    } else {
+        scanner.http_proxy.as_deref()
+    };
+    if let Some(p) = proxy.filter(|p| !p.is_empty()) {
+        args.extend(["--proxy".into(), p.into()]);
+    }
+    if !scanner.user_agent.is_empty() {
+        args.extend(["--user-agent".into(), scanner.user_agent.clone()]);
+    }
+    let mut headers: Vec<(&String, &String)> = scanner.custom_headers.iter().collect();
+    headers.sort();
+    let mut extra = Vec::new();
+    for (name, value) in headers {
+        // WPScan splits --headers on ';', which would mangle cookie lists.
+        if name.eq_ignore_ascii_case("cookie") {
+            args.extend(["--cookie-string".into(), value.clone()]);
+        } else {
+            extra.push(format!("{}: {}", name, value));
+        }
+    }
+    if !extra.is_empty() {
+        args.extend(["--headers".into(), extra.join("; ")]);
+    }
+    args
+}
+
 async fn run_wpscan(url: &str, path: &Path, config: &Config) -> Result<Vec<Finding>> {
+    let args = wpscan_args(url, config);
     debug!(
-        "[cms] running WPScan: {} --url {} --format json",
+        "[cms] running WPScan: {} {}",
         path.display(),
-        url
+        args.join(" ")
     );
 
     let output = match timeout(
         Duration::from_secs(config.tools.wpscan_timeout_secs),
-        Command::new(path)
-            .kill_on_drop(true)
-            .arg("--url")
-            .arg(url)
-            .arg("--format")
-            .arg("json")
-            .output(),
+        Command::new(path).kill_on_drop(true).args(&args).output(),
     )
     .await
     {
@@ -169,7 +200,25 @@ async fn run_wpscan(url: &str, path: &Path, config: &Config) -> Result<Vec<Findi
         )]);
     }
 
-    Ok(parse_wpscan_json(&stdout, url))
+    let mut findings = parse_wpscan_json(&stdout, url);
+    if findings.is_empty() && !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        findings.push(
+            Finding::new(
+                "cms",
+                "WPScan failed",
+                Severity::Info,
+                "WPScan exited with an error and reported no results; the WordPress site was not fully assessed",
+            )
+            .with_evidence(format!(
+                "Exit status: {} | Stderr: {}",
+                output.status,
+                stderr.trim()
+            ))
+            .with_remediation("Run WPScan manually against the target to investigate the failure."),
+        );
+    }
+    Ok(findings)
 }
 
 fn parse_wpscan_json(json: &str, target_url: &str) -> Vec<Finding> {
@@ -189,6 +238,34 @@ fn parse_wpscan_json(json: &str, target_url: &str) -> Vec<Finding> {
     };
 
     let mut findings = Vec::new();
+
+    if let Some(reason) = value.get("scan_aborted").and_then(|v| v.as_str()) {
+        findings.push(
+            Finding::new(
+                "cms",
+                "WPScan scan aborted",
+                Severity::Info,
+                "WPScan aborted the scan; the WordPress site was not assessed",
+            )
+            .with_evidence(format!("Target: {} | Reason: {}", target_url, reason))
+            .with_remediation(
+                "Resolve the reported issue (e.g. TLS, redirects, detection) and rerun WPScan.",
+            ),
+        );
+    }
+
+    if let Some(err) = value.get("vuln_api").and_then(|v| v.get("error")) {
+        findings.push(
+            Finding::new(
+                "cms",
+                "WPScan vulnerability data unavailable",
+                Severity::Info,
+                "WPScan could not query its vulnerability API, so no vulnerabilities were reported",
+            )
+            .with_evidence(format!("Error: {}", format_value(Some(err))))
+            .with_remediation("Configure a valid WPScan API token to retrieve vulnerability data."),
+        );
+    }
 
     // WordPress core version vulnerabilities.
     if let Some(version) = value.get("version") {
@@ -262,8 +339,11 @@ fn parse_wpscan_json(json: &str, target_url: &str) -> Vec<Finding> {
                 .get("found_by")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let data = format_value(item.get("data"));
-            let severity = interesting_finding_severity(finding_type, &data);
+            let url = format_value(item.get("url"));
+            let details = format_value(item.get("to_s"));
+            let entries = flatten_references(item.get("interesting_entries")).join(", ");
+            let severity =
+                interesting_finding_severity(finding_type, &format!("{} {}", details, entries));
 
             findings.push(
                 Finding::new(
@@ -273,8 +353,11 @@ fn parse_wpscan_json(json: &str, target_url: &str) -> Vec<Finding> {
                     "WPScan reported an interesting finding",
                 )
                 .with_evidence(format!(
-                    "Target: {} | Found by: {} | Data: {}",
-                    target_url, found_by, data
+                    "URL: {} | Found by: {} | Details: {} | Entries: {}",
+                    if url.is_empty() { target_url } else { &url },
+                    found_by,
+                    details,
+                    entries
                 ))
                 .with_remediation(
                     "Review the finding and restrict or remove exposed resources as appropriate.",
@@ -295,7 +378,11 @@ fn add_vulns(component: &str, version: Option<&str>, vulns: &[Value], findings: 
         let cvss_score = vuln
             .get("cvss")
             .and_then(|v| v.get("score"))
-            .and_then(|v| v.as_f64());
+            // WPScan emits the score as a string ("9.8"); accept numbers too.
+            .and_then(|v| {
+                v.as_f64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+            });
         let fixed_in = format_value(vuln.get("fixed_in"));
         let references = flatten_references(vuln.get("references"));
 
@@ -357,6 +444,9 @@ fn interesting_finding_severity(finding_type: &str, data: &str) -> Severity {
         || text.contains("sql")
         || text.contains("dump")
         || text.contains("listing")
+        || text.contains("debug")
+        || text.contains("emergency")
+        || text.contains("export")
     {
         Severity::Low
     } else {
@@ -451,9 +541,11 @@ mod tests {
             },
             "interesting_findings": [
                 {
-                    "type": "Directory listing",
-                    "found_by": "Direct Access",
-                    "data": {"path": "/wp-content/uploads/"}
+                    "url": "http://example.com/wp-content/uploads/",
+                    "to_s": "Upload directory has listing enabled: http://example.com/wp-content/uploads/",
+                    "type": "upload_directory_listing",
+                    "found_by": "Direct Access (Aggressive Detection)",
+                    "interesting_entries": []
                 }
             ]
         }"#;
@@ -473,7 +565,7 @@ mod tests {
             .any(|t| t.contains("WordPress theme: twentytwentyfour - Test Theme Vuln")));
         assert!(titles
             .iter()
-            .any(|t| t.contains("WPScan: Directory listing")));
+            .any(|t| t.contains("WPScan: upload_directory_listing")));
 
         let core = findings
             .iter()
@@ -490,5 +582,89 @@ mod tests {
             })
             .unwrap();
         assert_eq!(theme.severity, Severity::Medium);
+
+        let listing = findings
+            .iter()
+            .find(|f| f.title == "WPScan: upload_directory_listing")
+            .unwrap();
+        assert_eq!(listing.severity, Severity::Low);
+        assert!(listing.evidence[0].contains("URL: http://example.com/wp-content/uploads/"));
+    }
+
+    #[test]
+    fn interesting_finding_uses_url_and_entries() {
+        let json = r#"{"interesting_findings": [{
+            "url": "http://example.com/wp-content/debug.log",
+            "to_s": "Debug Log found: http://example.com/wp-content/debug.log",
+            "type": "debug_log",
+            "found_by": "Direct Access (Aggressive Detection)",
+            "interesting_entries": ["PHP Fatal error"]
+        }]}"#;
+        let findings = parse_wpscan_json(json, "http://example.com/");
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Low);
+        let ev = &findings[0].evidence[0];
+        assert!(
+            ev.contains("URL: http://example.com/wp-content/debug.log"),
+            "{}",
+            ev
+        );
+        assert!(ev.contains("PHP Fatal error"), "{}", ev);
+    }
+
+    #[test]
+    fn string_cvss_score_sets_severity() {
+        let json = r#"{"version": {"number": "6.0", "vulnerabilities": [
+            {"title": "RCE", "cvss": {"score": "9.8", "vector": "AV:N"}}
+        ]}}"#;
+        let findings = parse_wpscan_json(json, "http://example.com/");
+        assert_eq!(findings[0].severity, Severity::Critical);
+        assert!(findings[0].evidence.iter().any(|e| e == "CVSS score: 9.8"));
+    }
+
+    #[test]
+    fn scan_aborted_and_api_error_are_reported() {
+        let json = r#"{"scan_aborted": "The remote website is up, but does not seem to be running WordPress.",
+            "vuln_api": {"error": "No WPScan API Token given"}}"#;
+        let findings = parse_wpscan_json(json, "http://example.com/");
+        let titles: Vec<&str> = findings.iter().map(|f| f.title.as_str()).collect();
+        assert!(titles.contains(&"WPScan scan aborted"), "{:?}", titles);
+        assert!(
+            titles.contains(&"WPScan vulnerability data unavailable"),
+            "{:?}",
+            titles
+        );
+        assert!(findings[0].evidence[0].contains("does not seem to be running WordPress"));
+    }
+
+    #[test]
+    fn wpscan_args_follow_scanner_config() {
+        let mut config = Config::load(None).unwrap();
+        config.scanner.verify_tls_certificates = false;
+        config.scanner.https_proxy = Some("http://proxy:8080".into());
+        config.scanner.http_proxy = Some("http://plain:3128".into());
+        config.scanner.user_agent = "wasp-test".into();
+        config.scanner.custom_headers.clear();
+        config
+            .scanner
+            .custom_headers
+            .insert("X-Test".into(), "1".into());
+        config
+            .scanner
+            .custom_headers
+            .insert("Cookie".into(), "a=1; b=2".into());
+
+        let args = wpscan_args("https://example.com/", &config);
+        let joined = args.join(" ");
+        assert!(args.contains(&"--disable-tls-checks".to_string()));
+        assert!(joined.contains("--proxy http://proxy:8080"), "{}", joined);
+        assert!(joined.contains("--user-agent wasp-test"), "{}", joined);
+        assert!(joined.contains("--headers X-Test: 1"), "{}", joined);
+        assert!(joined.contains("--cookie-string a=1; b=2"), "{}", joined);
+
+        config.scanner.verify_tls_certificates = true;
+        let args = wpscan_args("http://example.com/", &config);
+        assert!(!args.contains(&"--disable-tls-checks".to_string()));
+        assert!(args.join(" ").contains("--proxy http://plain:3128"));
     }
 }

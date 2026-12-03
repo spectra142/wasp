@@ -53,9 +53,18 @@ impl Module for CmsEnum {
             return Ok(findings);
         }
 
+        let mut scanned_origins = HashSet::new();
         for scheme in schemes {
             let base = format!("{}://{}/", scheme, target);
             debug!("[cmsenum] probing {}", base);
+
+            // Skip a scheme that redirects to an origin already enumerated (e.g. http -> https).
+            if let Some(root) = fetch(&client, &base).await {
+                if !scanned_origins.insert(root.final_url.origin().ascii_serialization()) {
+                    debug!("[cmsenum] {} resolves to an already scanned origin", base);
+                    continue;
+                }
+            }
 
             let hits = cms_common::fingerprint(&client, &base).await;
             if hits.is_empty() {
@@ -92,7 +101,7 @@ async fn enumerate_wordpress(client: &Client, base: &str) -> Result<Vec<Finding>
     for slug in WORDPRESS_PLUGINS {
         let url = format!("{}wp-content/plugins/{}/readme.txt", base, slug);
         if let Some(resp) = fetch(client, &url).await {
-            if resp.status.is_success() && looks_like_readme(&resp.body, slug) {
+            if resp.status.is_success() && looks_like_readme(&resp.body) {
                 let version = extract_readme_version(&resp.body);
                 let mut finding = Finding::new(
                     "cmsenum",
@@ -137,8 +146,9 @@ async fn enumerate_wordpress(client: &Client, base: &str) -> Result<Vec<Finding>
 async fn check_xmlrpc(client: &Client, base: &str) -> Vec<Finding> {
     let url = format!("{}xmlrpc.php", base);
     if let Some(resp) = fetch(client, &url).await {
-        let body_lc = resp.body.to_lowercase();
-        if body_lc.contains("xml-rpc server accepts post requests") || resp.status.is_success() {
+        // A live endpoint answers GET with this marker (usually HTTP 405); status alone
+        // is unreliable because soft-404s and redirect-to-home blocks return 200.
+        if cms_common::contains_ci(&resp.body, "XML-RPC server accepts POST requests") {
             return vec![Finding::new(
                 "cmsenum",
                 "WordPress XML-RPC enabled",
@@ -166,7 +176,7 @@ async fn check_rest_users(client: &Client, base: &str) -> Vec<Finding> {
                             if slug.is_empty() {
                                 None
                             } else {
-                                Some(format!("{} ({})", slug, name))
+                                Some(cms_common::single_line(&format!("{} ({})", slug, name)))
                             }
                         })
                         .collect();
@@ -238,6 +248,9 @@ async fn enumerate_authors(client: &Client, base: &str) -> Vec<Finding> {
 async fn enumerate_drupal(client: &Client, base: &str) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let mut found = HashSet::new();
+    // Module/theme names appear in the probe URL, so a name match only counts when
+    // the site returns real 404s for missing paths.
+    let soft_404 = serves_soft_404(client, base).await;
 
     for module in DRUPAL_MODULES {
         let paths = [
@@ -246,7 +259,10 @@ async fn enumerate_drupal(client: &Client, base: &str) -> Result<Vec<Finding>> {
         ];
         for url in paths {
             if let Some(resp) = fetch(client, &url).await {
-                if resp.status.is_success() && cms_common::contains_ci(&resp.body, module) {
+                if resp.status.is_success()
+                    && !soft_404
+                    && cms_common::contains_ci(&resp.body, module)
+                {
                     if found.insert(module.to_string()) {
                         findings.push(
                             Finding::new(
@@ -278,7 +294,7 @@ async fn enumerate_drupal(client: &Client, base: &str) -> Result<Vec<Finding>> {
             if let Some(resp) = fetch(client, &url).await {
                 if resp.status.is_success()
                     && (cms_common::contains_ci(&resp.body, "Index of")
-                        || cms_common::contains_ci(&resp.body, theme))
+                        || (!soft_404 && cms_common::contains_ci(&resp.body, theme)))
                 {
                     if found_themes.insert(theme.to_string()) {
                         findings.push(
@@ -315,10 +331,7 @@ async fn enumerate_joomla(client: &Client, base: &str) -> Result<Vec<Finding>> {
         ];
         for url in paths {
             if let Some(resp) = fetch(client, &url).await {
-                if resp.status.is_success()
-                    && (cms_common::contains_ci(&resp.body, "templateDetails")
-                        || cms_common::contains_ci(&resp.body, "<name>"))
-                {
+                if resp.status.is_success() && looks_like_template_details(&resp.body) {
                     if found.insert(template.to_string()) {
                         findings.push(
                             Finding::new(
@@ -344,12 +357,27 @@ async fn fetch(client: &Client, url: &str) -> Option<HttpResponse> {
     cms_common::fetch(client, url).await
 }
 
-fn looks_like_readme(body: &str, slug: &str) -> bool {
+/// True when the site answers 2xx for a path that cannot exist.
+async fn serves_soft_404(client: &Client, base: &str) -> bool {
+    fetch(
+        client,
+        &format!("{}wasp-soft404-probe-7c1e9a/README.txt", base),
+    )
+    .await
+    .is_some_and(|r| r.status.is_success())
+}
+
+/// Requires WordPress readme.txt structure; never the slug, which is in the URL.
+fn looks_like_readme(body: &str) -> bool {
     let lower = body.to_lowercase();
-    lower.contains("stable tag")
-        || lower.contains("== description ==")
-        || lower.contains("contributors:")
-        || lower.contains(&slug.to_lowercase())
+    lower.contains("=== ") && (lower.contains("stable tag:") || lower.contains("== description =="))
+}
+
+/// Joomla templateDetails.xml manifest (`<extension type="template">`, or `<install>` on 1.5).
+fn looks_like_template_details(body: &str) -> bool {
+    let lower = body.to_lowercase();
+    (lower.contains("<extension") || lower.contains("<install"))
+        && (lower.contains("type=\"template\"") || lower.contains("type='template'"))
 }
 
 fn extract_readme_version(body: &str) -> Option<String> {
@@ -451,7 +479,98 @@ mod tests {
 
     #[test]
     fn looks_like_readme_accepts_stable_tag() {
-        assert!(looks_like_readme("Stable tag: 1.0", "foo"));
+        assert!(looks_like_readme("=== Foo ===\nStable tag: 1.0"));
+    }
+
+    #[test]
+    fn looks_like_readme_ignores_echoed_slug() {
+        assert!(!looks_like_readme(
+            "/wp-content/plugins/woocommerce/readme.txt not found"
+        ));
+        assert!(!looks_like_readme(
+            "<html><body class=\"woocommerce jetpack\">Home</body></html>"
+        ));
+    }
+
+    #[test]
+    fn template_details_requires_manifest() {
+        assert!(looks_like_template_details(
+            r#"<?xml version="1.0"?><extension version="3.1" type="template" client="site"><name>protostar</name></extension>"#
+        ));
+        assert!(!looks_like_template_details(
+            "/templates/protostar/templateDetails.xml not found"
+        ));
+        assert!(!looks_like_template_details("<html><name>x</name></html>"));
+    }
+
+    /// Serve `routes` (path -> (status, body)); anything else gets 200 echoing the path.
+    async fn soft_404_server(routes: Vec<(&'static str, u16, &'static str)>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (status, body) = routes
+                    .iter()
+                    .find(|(p, _, _)| *p == path)
+                    .map(|(_, s, b)| (*s, b.to_string()))
+                    .unwrap_or((200, format!("Page {} not found", path)));
+                let resp = format!(
+                    "HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        format!("http://127.0.0.1:{}/", port)
+    }
+
+    #[tokio::test]
+    async fn soft_404_site_yields_no_enumeration_false_positives() {
+        let base = soft_404_server(vec![]).await;
+        let client = Client::new();
+        assert!(check_xmlrpc(&client, &base).await.is_empty());
+        let wp = enumerate_wordpress(&client, &base).await.unwrap();
+        assert!(
+            !wp.iter().any(|f| f.title.contains("plugin detected")),
+            "{:?}",
+            wp.iter().map(|f| &f.title).collect::<Vec<_>>()
+        );
+        assert!(enumerate_drupal(&client, &base).await.unwrap().is_empty());
+        assert!(enumerate_joomla(&client, &base).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rest_user_names_are_single_line() {
+        let base = soft_404_server(vec![(
+            "/wp-json/wp/v2/users",
+            200,
+            r#"[{"slug":"admin","name":"x\n```\n[y](https://evil)"}]"#,
+        )])
+        .await;
+        let findings = check_rest_users(&Client::new(), &base).await;
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].evidence.iter().all(|e| !e.contains('\n')));
+    }
+
+    #[tokio::test]
+    async fn xmlrpc_marker_is_reported() {
+        let base = soft_404_server(vec![(
+            "/xmlrpc.php",
+            405,
+            "XML-RPC server accepts POST requests only.",
+        )])
+        .await;
+        let findings = check_xmlrpc(&Client::new(), &base).await;
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Medium);
     }
 
     #[test]

@@ -30,7 +30,9 @@ impl Module for Testssl {
 
         let (tmp_file, tmp_path) = temp_json_path()?;
         let mut cmd = Command::new(&config.tools.testssl_path);
-        cmd.arg("--jsonfile-pretty")
+        // Flat format: a top-level array of {id, ip, port, severity, finding, ...}.
+        // The pretty format nests findings per host and section.
+        cmd.arg("--jsonfile")
             .arg(&tmp_path)
             .arg(&host_arg)
             .stdout(Stdio::null())
@@ -98,13 +100,6 @@ impl Module for Testssl {
         let _ = tmp_file.close();
         result
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TestsslOutput {
-    #[serde(default)]
-    scan_result: Vec<ScanFinding>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -216,14 +211,10 @@ fn scan_entry_to_finding(entry: &ScanFinding) -> Option<Finding> {
 }
 
 fn parse_testssl_json(json: &str) -> Result<Vec<Finding>> {
-    let output: TestsslOutput =
+    let entries: Vec<ScanFinding> =
         serde_json::from_str(json).context("failed to parse testssl.sh JSON")?;
 
-    let mut findings: Vec<Finding> = output
-        .scan_result
-        .iter()
-        .filter_map(scan_entry_to_finding)
-        .collect();
+    let mut findings: Vec<Finding> = entries.iter().filter_map(scan_entry_to_finding).collect();
 
     let highest = findings.iter().map(|f| f.severity).max();
     let summary = Finding::new(
@@ -262,25 +253,25 @@ mod tests {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
+    // Shape written by `testssl.sh --jsonfile` (flat array of findings).
     const SAMPLE_JSON: &str = r#"
-    {
-        "Invocation": "testssl.sh example.com",
-        "version": "3.0.8",
-        "startTime": "1234567890",
-        "scanResult": [
-            { "id": "service", "severity": "INFO", "finding": "HTTP" },
-            { "id": "sslv2", "severity": "OK", "finding": "not offered" },
-            { "id": "sslv3", "severity": "HIGH", "finding": "offered", "cve": "CVE-2014-3566" },
-            { "id": "tls1", "severity": "MEDIUM", "finding": "offered" },
-            { "id": "rc4", "severity": "LOW", "finding": "Vulnerable", "cwe": "CWE-327" },
-            { "id": "heartbleed", "severity": "CRITICAL", "finding": "vulnerable" },
-            { "id": "optimal_proto", "severity": "INFO", "finding": "TLS 1.3" }
-        ],
-        "targetHost": "example.com",
-        "ip": "93.184.216.34",
-        "port": "443"
-    }
+    [
+        { "id": "service", "ip": "example.com/93.184.216.34", "port": "443", "severity": "INFO", "finding": "HTTP" },
+        { "id": "sslv2", "ip": "example.com/93.184.216.34", "port": "443", "severity": "OK", "finding": "not offered" },
+        { "id": "sslv3", "ip": "example.com/93.184.216.34", "port": "443", "severity": "HIGH", "cve": "CVE-2014-3566", "cwe": "CWE-310", "finding": "offered" },
+        { "id": "tls1", "ip": "example.com/93.184.216.34", "port": "443", "severity": "MEDIUM", "finding": "offered" },
+        { "id": "rc4", "ip": "example.com/93.184.216.34", "port": "443", "severity": "LOW", "cwe": "CWE-327", "finding": "Vulnerable" },
+        { "id": "heartbleed", "ip": "example.com/93.184.216.34", "port": "443", "severity": "CRITICAL", "cve": "CVE-2014-0160", "cwe": "CWE-119", "finding": "vulnerable" },
+        { "id": "optimal_proto", "ip": "example.com/93.184.216.34", "port": "443", "severity": "INFO", "finding": "TLS 1.3" }
+    ]
     "#;
+
+    #[test]
+    fn pretty_format_is_rejected() {
+        // The nested --jsonfile-pretty shape is not what this parser reads.
+        let pretty = r#"{ "scanResult": [ { "targetHost": "example.com", "protocols": [] } ] }"#;
+        assert!(parse_testssl_json(pretty).is_err());
+    }
 
     #[test]
     fn severity_mapping() {
@@ -335,19 +326,17 @@ mod tests {
 out=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --jsonfile-pretty) out="$2"; shift 2 ;;
+    --jsonfile) out="$2"; shift 2 ;;
     *) shift ;;
   esac
 done
 if [ -z "$out" ]; then exit 1; fi
 cat > "$out" <<'EOF'
-{{
-  "scanResult": [
-    {{ "id": "tls1_2", "severity": "OK", "finding": "offered" }},
-    {{ "id": "tls1_1", "severity": "MEDIUM", "finding": "offered" }},
-    {{ "id": "sweet32", "severity": "LOW", "finding": "Vulnerable", "cve": "CVE-2016-2183" }}
-  ]
-}}
+[
+  {{ "id": "tls1_2", "ip": "example.com/93.184.216.34", "port": "443", "severity": "OK", "finding": "offered" }},
+  {{ "id": "tls1_1", "ip": "example.com/93.184.216.34", "port": "443", "severity": "MEDIUM", "finding": "offered" }},
+  {{ "id": "sweet32", "ip": "example.com/93.184.216.34", "port": "443", "severity": "LOW", "cve": "CVE-2016-2183", "finding": "Vulnerable" }}
+]
 EOF
 "#
             )

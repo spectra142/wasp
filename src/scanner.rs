@@ -71,12 +71,10 @@ impl Scanner {
 
     pub async fn run(&self, target: &Target) -> Result<Report> {
         let mut report = Report::new(target.to_string());
-        let global_semaphore = self
-            .config
-            .scanner
-            .concurrency_semaphore
-            .clone()
-            .unwrap_or_else(|| Arc::new(Semaphore::new(self.config.scanner.concurrency.max(1))));
+        // Modules get their own semaphore: modules acquire permits from the shared
+        // `config.scanner.concurrency_semaphore` for their requests, so holding one of
+        // those for the whole module run would deadlock at low concurrency.
+        let module_semaphore = Arc::new(Semaphore::new(self.config.scanner.concurrency.max(1)));
         let host = target.host();
         let rate_limiter = self.rate_limiter_for_host(&host).await;
 
@@ -98,7 +96,7 @@ impl Scanner {
                 limiter.acquire_one().await;
             }
 
-            let permit = global_semaphore.clone().acquire_owned().await?;
+            let permit = module_semaphore.clone().acquire_owned().await?;
             let module_name = module.name().to_string();
             let target = target.clone();
             let config = self.config.clone();
@@ -236,9 +234,9 @@ async fn run_with_retries(
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("module produced no result")))
 }
 
-/// Heuristic that decides whether an error is likely transient (network
-/// timeouts, DNS resolution failures, connection resets, etc.) and worth
-/// retrying.
+/// Heuristic that decides whether an error is likely transient (DNS resolution
+/// failures, connection resets, etc.) and worth retrying. Timeouts are not
+/// retried: the whole module would rerun, multiplying the configured timeout.
 fn is_transient_error(error: &anyhow::Error) -> bool {
     let message = format!("{}", error).to_lowercase();
     let chain: String = error
@@ -250,8 +248,6 @@ fn is_transient_error(error: &anyhow::Error) -> bool {
     let text = format!("{} {}", message, chain);
 
     let patterns = [
-        "timeout",
-        "timed out",
         "connection refused",
         "connection reset",
         "broken pipe",
@@ -496,6 +492,51 @@ mod tests {
 
         let e = anyhow::anyhow!("permanent failure: something really bad happened");
         assert!(!is_transient_error(&e));
+    }
+
+    #[tokio::test]
+    async fn timeouts_are_not_transient() {
+        let e = anyhow::anyhow!("\"nmap\" timed out after 120s").context("failed to run nmap");
+        assert!(!is_transient_error(&e));
+        let e = anyhow::anyhow!("testssl.sh execution timed out after 120s");
+        assert!(!is_transient_error(&e));
+    }
+
+    /// A module that takes a permit from the shared request semaphore, like
+    /// portscan/recon/secrets/webvulns do.
+    struct SemaphoreModule;
+
+    #[async_trait]
+    impl Module for SemaphoreModule {
+        fn name(&self) -> &'static str {
+            "mock-semaphore"
+        }
+
+        fn description(&self) -> &'static str {
+            "acquires a shared permit"
+        }
+
+        async fn run(&self, _target: &Target, config: &Config) -> Result<Vec<Finding>> {
+            let sem = config.scanner.concurrency_semaphore.clone().unwrap();
+            let _permit = sem.acquire_owned().await?;
+            Ok(vec![])
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrency_one_does_not_deadlock_modules_using_shared_semaphore() {
+        let mut config = Config::load(None).unwrap();
+        config.scanner.concurrency = 1;
+        config.scanner.concurrency_semaphore = Some(Arc::new(Semaphore::new(1)));
+        let mut scanner = Scanner::new(config).with_rate_limit(None).with_retries(0);
+        scanner.modules = vec![Arc::new(SemaphoreModule), Arc::new(SemaphoreModule)];
+
+        let target = Target::parse("127.0.0.1").unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(5), scanner.run(&target))
+            .await
+            .expect("scan deadlocked")
+            .unwrap();
+        assert!(report.findings.is_empty());
     }
 
     #[tokio::test]

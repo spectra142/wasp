@@ -187,6 +187,15 @@ impl Config {
                 Self::resolve_relative(&base, &config.modules.secrets.path_wordlist);
         }
 
+        for wordlist in [
+            &config.modules.recon.subdomain_wordlist,
+            &config.modules.secrets.path_wordlist,
+        ] {
+            if !wordlist.exists() {
+                log::warn!("configured wordlist {:?} does not exist", wordlist);
+            }
+        }
+
         let permits = config.scanner.concurrency.max(1);
         config.scanner.concurrency_semaphore = Some(Arc::new(Semaphore::new(permits)));
 
@@ -195,9 +204,15 @@ impl Config {
 
     fn resolve_relative(base: &Path, path: &Path) -> PathBuf {
         if path.is_absolute() {
+            return path.to_path_buf();
+        }
+        let joined = base.join(path);
+        // The shipped config/default.toml uses CWD-relative paths ("wordlists/..."),
+        // so fall back to the path as written when the config-relative one is missing.
+        if !joined.exists() && path.exists() {
             path.to_path_buf()
         } else {
-            base.join(path)
+            joined
         }
     }
 
@@ -251,5 +266,26 @@ impl Config {
         self.http_client_builder()?
             .build()
             .context("failed to build HTTP client")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_config_resolves_existing_wordlists() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("config/default.toml");
+        let config = Config::load(Some(&path)).unwrap();
+        // Tests run with CWD at the crate root, where ./wordlists lives.
+        assert!(config.modules.recon.subdomain_wordlist.exists());
+        assert!(config.modules.secrets.path_wordlist.exists());
+    }
+
+    #[test]
+    fn config_relative_wordlist_wins_when_present() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let resolved = Config::resolve_relative(base, Path::new("wordlists/subdomains.txt"));
+        assert_eq!(resolved, base.join("wordlists/subdomains.txt"));
     }
 }

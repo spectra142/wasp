@@ -84,6 +84,8 @@ async fn run_nuclei_scan(url: &str, config: &Config) -> Result<Vec<Finding>> {
     let binary = &config.tools.nuclei_path;
     let mut cmd = Command::new(binary);
     cmd.arg("-u").arg(url).arg("-j");
+    // Without this, a timeout drops the future but leaves nuclei scanning.
+    cmd.kill_on_drop(true);
 
     debug!("running nuclei scan: {:?} -u {} -j", binary, url);
 
@@ -163,6 +165,8 @@ struct NucleiJsonLine {
     host: String,
     #[serde(rename = "matched-at")]
     matched_at: Option<String>,
+    #[serde(default, rename = "matcher-name")]
+    matcher_name: Option<String>,
     #[serde(default, rename = "extracted-results")]
     extracted_results: Vec<String>,
     info: NucleiInfo,
@@ -190,13 +194,17 @@ fn parse_nuclei_json_line(line: &str) -> Result<Finding> {
         .unwrap_or(&parsed.info.name)
         .to_string();
 
+    // "URL:" first so report dedup keys on the matched URL, not on a URL that
+    // happens to appear in the template description.
+    let matched = parsed.matched_at.as_deref().unwrap_or(&parsed.host);
     let mut evidence = vec![
+        format!("URL: {}", matched),
         format!("Host: {}", parsed.host),
         format!("Template: {}", parsed.template_id),
     ];
 
-    if let Some(matched) = parsed.matched_at {
-        evidence.push(format!("Matched at: {}", matched));
+    if let Some(matcher) = &parsed.matcher_name {
+        evidence.push(format!("Matcher: {}", matcher));
     }
 
     if !parsed.extracted_results.is_empty() {
@@ -208,8 +216,13 @@ fn parse_nuclei_json_line(line: &str) -> Result<Finding> {
 
     let remediation = parsed.info.remediation.unwrap_or_default();
 
-    let mut finding = Finding::new("nuclei", &parsed.info.name, severity, &description)
-        .with_remediation(remediation);
+    // Dedup keys on title, so distinct matchers of one template stay separate.
+    let title = match &parsed.matcher_name {
+        Some(m) => format!("{} [{}]", parsed.info.name, m),
+        None => parsed.info.name.clone(),
+    };
+    let mut finding =
+        Finding::new("nuclei", &title, severity, &description).with_remediation(remediation);
 
     finding.evidence = evidence;
     Ok(finding)
@@ -261,6 +274,17 @@ mod tests {
         let line = r#"{"template-id":"custom","host":"http://example.com","info":{"name":"Custom Finding","severity":"unknown"}}"#;
         let finding = parse_nuclei_json_line(line).unwrap();
         assert_eq!(finding.severity, Severity::Info);
+    }
+
+    #[test]
+    fn distinct_matchers_survive_dedup() {
+        let a = r#"{"template-id":"tech-detect","host":"https://x","matched-at":"https://x/","matcher-name":"nginx","info":{"name":"Wappalyzer Technology Detection","severity":"info","description":"see https://ref.example/doc"}}"#;
+        let b = r#"{"template-id":"tech-detect","host":"https://x","matched-at":"https://x/","matcher-name":"php","info":{"name":"Wappalyzer Technology Detection","severity":"info","description":"see https://ref.example/doc"}}"#;
+        let fa = parse_nuclei_json_line(a).unwrap();
+        assert_eq!(fa.evidence[0], "URL: https://x/");
+        assert!(fa.title.contains("nginx"));
+        let findings = vec![fa, parse_nuclei_json_line(b).unwrap()];
+        assert_eq!(crate::finding::deduplicate_findings(findings).len(), 2);
     }
 
     #[test]
