@@ -61,6 +61,14 @@ impl ServiceFingerprint {
 
 static FINGERPRINTS: LazyLock<Vec<ServiceFingerprint>> = LazyLock::new(|| {
     vec![
+        // Elasticsearch answers over HTTP, so it must come before the HTTP
+        // fingerprints. The version lives in the JSON body on a later line.
+        ServiceFingerprint {
+            ports: &[9200],
+            regex: Regex::new(r#"(?is)elastic(?:.*?"number"\s*:\s*"(\d+\.\d+[^"]*)")?"#).unwrap(),
+            service: "elasticsearch",
+            version_group: Some(1),
+        },
         // HTTP server banner (more specific than protocol match).
         ServiceFingerprint {
             ports: &[
@@ -124,7 +132,7 @@ static FINGERPRINTS: LazyLock<Vec<ServiceFingerprint>> = LazyLock::new(|| {
         // IMAP.
         ServiceFingerprint {
             ports: &[143, 993],
-            regex: Regex::new(r"(?i)^\*\s+OK.*?(?:IMAP4?|Dovecot|Courier).*?(\d+\.\d+\S*)?").unwrap(),
+            regex: Regex::new(r"(?i)^\*\s+OK.*?(?:IMAP4?|Dovecot|Courier)(?:[^\r\n]*?(\d+\.\d+\S*))?").unwrap(),
             service: "imap",
             version_group: Some(1),
         },
@@ -182,13 +190,6 @@ static FINGERPRINTS: LazyLock<Vec<ServiceFingerprint>> = LazyLock::new(|| {
             ports: &[873],
             regex: Regex::new(r"(?i)^@RSYNCD:\s*(\d+\.\d+)").unwrap(),
             service: "rsync",
-            version_group: Some(1),
-        },
-        // Elasticsearch.
-        ServiceFingerprint {
-            ports: &[9200],
-            regex: Regex::new(r"(?i)(?:elastic|elasticsearch).*?(\d+\.\d+\S*)?").unwrap(),
-            service: "elasticsearch",
             version_group: Some(1),
         },
     ]
@@ -319,18 +320,20 @@ impl Module for Portscan {
 
 /// Build the port list to scan. Uses the built-in top-1000 list first, then
 /// fills the remainder sequentially so existing `top_ports = N` behaviour is
-/// preserved for values larger than 1000.
+/// preserved for values larger than 1000. For N > 1000 the result is all of
+/// the top-1000 ports plus every port in 1..=N, so raising N never drops a
+/// port that a smaller N scanned.
 fn ports_to_scan(top_ports: usize) -> Vec<u16> {
     let top_ports = top_ports.clamp(1, 65535);
     if top_ports <= TOP_1000_TCP_PORTS.len() {
         TOP_1000_TCP_PORTS[..top_ports].to_vec()
     } else {
-        // Preserve the historical 1..=top_ports coverage while keeping the
-        // top-1000 ports at the front of the scan order.
-        let mut ports = Vec::with_capacity(top_ports);
+        // Keep all top-1000 ports at the front of the scan order, then add the
+        // historical 1..=top_ports coverage.
+        let mut ports = Vec::with_capacity(top_ports + TOP_1000_TCP_PORTS.len());
         let mut seen: std::collections::HashSet<u16> = std::collections::HashSet::new();
         for &p in TOP_1000_TCP_PORTS.iter() {
-            if p <= top_ports as u16 && seen.insert(p) {
+            if seen.insert(p) {
                 ports.push(p);
             }
         }
@@ -364,15 +367,11 @@ fn parse_port_ranges(s: &str) -> Result<Vec<u16>, std::num::ParseIntError> {
 async fn run_portscan(target: &Target, config: &Config, ports: &[u16]) -> Result<Vec<Finding>> {
     let mut findings = Vec::new();
     let host = target.host();
-    let semaphore = config
-        .scanner
-        .concurrency_semaphore
-        .clone()
-        .unwrap_or_else(|| {
-            Arc::new(tokio::sync::Semaphore::new(
-                config.scanner.concurrency.max(1),
-            ))
-        });
+    // Own semaphore: the scanner already holds a permit from the global one for
+    // this module, so taking per-port permits from it can deadlock (e.g. -r 1).
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(
+        config.scanner.concurrency.max(1),
+    ));
     let connect_timeout = config.timeout();
     let banner_bytes = config.modules.portscan.banner_bytes.max(1);
 
@@ -613,14 +612,73 @@ mod tests {
     #[test]
     fn ports_to_scan_fills_beyond_top_1000() {
         let ports = ports_to_scan(1005);
-        assert_eq!(ports.len(), 1005);
-        // All ports from 1..=1005 are covered exactly once.
-        let mut sorted = ports.clone();
-        sorted.sort();
-        assert_eq!(sorted, (1u16..=1005).collect::<Vec<_>>());
-        // The top-1000 ports that fall within the range appear first.
+        // No duplicates.
         let seen: std::collections::HashSet<_> = ports.iter().copied().collect();
         assert_eq!(seen.len(), ports.len());
+        // All ports from 1..=1005 are covered.
+        assert!((1u16..=1005).all(|p| seen.contains(&p)));
+        // The full top-1000 list comes first.
+        assert_eq!(ports[..1000], TOP_1000_TCP_PORTS[..]);
+    }
+
+    #[test]
+    fn ports_to_scan_is_monotonic_above_1000() {
+        let base: std::collections::HashSet<_> = ports_to_scan(1000).into_iter().collect();
+        for n in [1001, 2000, 10000] {
+            let bigger: std::collections::HashSet<_> = ports_to_scan(n).into_iter().collect();
+            assert!(base.is_subset(&bigger), "top_ports={} dropped ports", n);
+            assert!(bigger.contains(&3306) && bigger.contains(&8080));
+        }
+    }
+
+    #[test]
+    fn imap_fingerprint_extracts_version() {
+        let info = identify_service(
+            143,
+            "* OK [CAPABILITY IMAP4rev1] Courier-IMAP 4.1 ready",
+            true,
+        );
+        assert_eq!(info.name, "imap");
+        assert_eq!(info.version.as_deref(), Some("4.1"));
+    }
+
+    #[test]
+    fn elasticsearch_fingerprint_beats_http() {
+        let banner = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{\n  \"cluster_name\" : \"elasticsearch\",\n  \"version\" : {\n    \"number\" : \"7.10.2\",\n";
+        let info = identify_service(9200, banner, true);
+        assert_eq!(info.name, "elasticsearch");
+        assert_eq!(info.version.as_deref(), Some("7.10.2"));
+        // Plain HTTP on 9200 is still http.
+        let info = identify_service(9200, "HTTP/1.1 200 OK\r\nServer: nginx\r\n\r\n", true);
+        assert_eq!(info.name, "http");
+    }
+
+    #[tokio::test]
+    async fn run_portscan_does_not_deadlock_with_one_global_permit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = stream.write_all(b"SSH-2.0-OpenSSH_8.2\r\n").await;
+        });
+
+        let target = Target::parse("127.0.0.1").unwrap();
+        let mut config = Config::load(None).unwrap();
+        config.scanner.timeout_ms = 1000;
+        config.scanner.concurrency = 1;
+        let global = Arc::new(tokio::sync::Semaphore::new(1));
+        config.scanner.concurrency_semaphore = Some(global.clone());
+        // Simulate the scanner holding the only global permit for this module.
+        let _module_permit = global.acquire_owned().await.unwrap();
+
+        let findings = timeout(
+            Duration::from_secs(10),
+            run_portscan(&target, &config, &[port]),
+        )
+        .await
+        .expect("portscan deadlocked on the global semaphore")
+        .unwrap();
+        assert!(findings.iter().any(|f| f.title == "Port scan summary"));
     }
 
     #[test]
